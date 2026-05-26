@@ -1,3 +1,24 @@
+# -------------------------------------------------
+# This project aims to launch an international initiative in which mathematics 
+# becomes the primary engine of musical creation, with artificial intelligence 
+# serving only as an implementation tool. The goal is to establish a new global 
+# chart of melodies generated exclusively through mathematical models, without 
+# traditional human composition, transforming the process into an open challenge 
+# for mathematicians who are passionate about both science and music.
+#
+# This idea — the first of its kind worldwide — proposes a competition where 
+# musical hits are no longer composed through artistic intuition, but through 
+# equations, Fourier series, dynamical systems, harmonic fields, stochastic 
+# processes, and physical models, all orchestrated into a fully synthetic piece 
+# of music. In this way, mathematics becomes a new language of sound creation, 
+# capable of competing directly with classic hits produced by human musical talent.
+#
+# Production companies interested in supporting and promoting this unique 
+# initiative internationally — the creation of melodies generated solely through 
+# mathematical models and artificial intelligence as a new direction in the 
+# music industry — are invited to contact me at: coveidragos@yahoo.com, 
+# for collaboration and recognition of the authorship rights of this concept.
+# -------------------------------------------------
 import numpy as np
 import scipy.signal as signal
 from scipy.io.wavfile import write
