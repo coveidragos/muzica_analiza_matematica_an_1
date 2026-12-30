@@ -24,6 +24,8 @@ import scipy.signal as signal
 from scipy.io.wavfile import write, read as wavread
 import sys
 
+from eta_riccati import nearest, riccati_gamma_line
+
 # -------------------------------------------------
 # CONFIG GLOBAL
 # -------------------------------------------------
@@ -71,7 +73,7 @@ CHORD_SEMITONES = {
     'C':  [0, 4, 7, 12, 16, 19, 24],
     'G':  [-1, 2, 7, 11, 14, 19, 23],
     'Am': [0, 4, 9, 12, 16, 21, 24],
-    'F':  [0, 5, 8, 12, 17, 20, 24],
+    'F':  [0, 5, 9, 12, 17, 21, 24],
     'Bb': [2, 5, 10, 14, 17, 22],
     'D':  [2, 6, 9, 14, 18, 21],
     'Em': [4, 7, 11, 16, 19, 23]
@@ -128,18 +130,18 @@ def generate_melody_sequence(chord_sequence):
     pitches = np.zeros(num_steps)
     y = 12.0
     last_dir = 0.0
+    contour, fluct = riccati_gamma_line(num_steps, a=1.0)
 
     for s in range(num_steps):
         measure = s // 8
         chord_name = chord_sequence[measure]
 
-        drive_base = 1.8 * np.sin(2.0 * np.pi * s / 32.0)
-        noise = np.random.normal(0, 0.7)
-        drive = drive_base + noise + 0.35 * last_dir
+        # Target: eta_a rises, phi_a falls, plus f_a(X_t) - eta_a(t), mean zero (Thm. 3.1)
+        target = 12.0 + 8.0 * contour[s] + 2.5 * fluct[s]
 
         _, grad = get_chord_field_gradient(y, chord_name)
 
-        y_new = y + 0.09 * drive + 0.42 * grad
+        y_new = y + 0.60 * (target - y) + 0.35 * last_dir + 0.42 * grad
         y_new = np.clip(y_new, 0.0, 22.0)
 
         last_dir = np.sign(y_new - y)
@@ -317,8 +319,8 @@ class LeadSynth:
 
         for s in range(len(pitches)):
             measure = s // 8
-            is_solo = (72 <= measure < 88)
-            is_vocal = (24 <= measure < 72) or (88 <= measure < 96)
+            is_solo = (56 <= measure < 72)
+            is_vocal = (24 <= measure < 56) or (72 <= measure < 96)
             if not (is_solo or is_vocal):
                 continue
 
@@ -328,6 +330,9 @@ class LeadSynth:
                     pitch = 0.65 * pitch + 0.35 * pitches[s - 1]
             else:
                 pitch = np.round(pitch)
+
+            # Snap to the nearest tone of the active chord
+            pitch = nearest(pitch, CHORD_SEMITONES[chord_sequence[measure]])
 
             f0 = 261.63 * (2.0 ** (pitch / 12.0))
             note = np.zeros(step_samples)
@@ -353,7 +358,7 @@ class LeadSynth:
                 env = adsr_envelope(t_note, A=0.025, D=0.14, S=0.82, R=0.20, total_dur=step_dur)
                 note *= env
 
-            start_idx = s * step_samples
+            start_idx = int(s * step_dur * self.fs)
             end_idx = start_idx + step_samples
             if end_idx <= NUM_SAMPLES:
                 lead[start_idx:end_idx] += note
@@ -526,9 +531,10 @@ def build_track():
 # MAIN
 # -------------------------------------------------
 if __name__ == "__main__":
+    np.random.seed(2026)   # drum noise: reproducible output
     print("Generare piesă matematică 'top' (5 minute, versiune rafinată)...")
     track = build_track()
     print("Scriere fisier audio WAV...")
     sig_int16 = np.int16(track * 32767)
-    write("math_top_hit_pro_refined.wav", FS, sig_int16)
-    print("Fisierul 'math_top_hit_pro_refined.wav' a fost generat cu succes.")
+    write("math_top_hit_pro_refined_v1.wav", FS, sig_int16)
+    print("Fisierul 'math_top_hit_pro_refined_v1.wav' a fost generat cu succes.")

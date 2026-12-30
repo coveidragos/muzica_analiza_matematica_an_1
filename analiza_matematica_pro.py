@@ -26,6 +26,8 @@ from scipy.io.wavfile import write
 import soundfile as sf  # pentru citirea IR-ului de reverb
 import sys
 
+from eta_riccati import nearest, riccati_gamma_line
+
 # -------------------------------------------------
 # CONFIG GLOBAL
 # -------------------------------------------------
@@ -69,7 +71,7 @@ CHORD_SEMITONES = {
     'C':  [0, 4, 7, 12, 16, 19, 24],
     'G':  [-1, 2, 7, 11, 14, 19, 23],
     'Am': [0, 4, 9, 12, 16, 21, 24],
-    'F':  [0, 5, 8, 12, 17, 20, 24],
+    'F':  [0, 5, 9, 12, 17, 21, 24],
     'Bb': [2, 5, 10, 14, 17, 22]
 }
 
@@ -131,18 +133,18 @@ def generate_melody_sequence(chord_sequence):
 
     # stări simple pentru „contur melodic” (Markov light)
     last_dir = 0.0
+    contour, fluct = riccati_gamma_line(num_steps, a=1.0)
 
     for s in range(num_steps):
         measure = s // 8
         chord_name = chord_sequence[measure]
 
-        drive_base = 2.0 * np.sin(2.0 * np.pi * s / 32.0)
-        noise = np.random.normal(0, 0.9)
-        drive = drive_base + noise + 0.4 * last_dir
+        # Target: eta_a rises, phi_a falls, plus f_a(X_t) - eta_a(t), mean zero (Thm. 3.1)
+        target = 12.0 + 8.0 * contour[s] + 2.5 * fluct[s]
 
         _, grad = get_chord_field_gradient(y, chord_name)
 
-        y_new = y + 0.10 * drive + 0.45 * grad
+        y_new = y + 0.60 * (target - y) + 0.35 * last_dir + 0.45 * grad
         y_new = np.clip(y_new, 0.0, 22.0)
 
         last_dir = np.sign(y_new - y)
@@ -338,6 +340,9 @@ class LeadSynth:
             else:
                 pitch = np.round(pitch)
 
+            # Snap to the nearest tone of the active chord
+            pitch = nearest(pitch, CHORD_SEMITONES[chord_sequence[measure]])
+
             f0 = 261.63 * (2.0 ** (pitch / 12.0))
             note = np.zeros(step_samples)
 
@@ -365,7 +370,7 @@ class LeadSynth:
                 env = adsr_envelope(t_note, A=0.02, D=0.12, S=0.8, R=0.18, total_dur=step_dur)
                 note *= env
 
-            start_idx = s * step_samples
+            start_idx = int(s * step_dur * self.fs)
             end_idx = start_idx + step_samples
             if end_idx <= NUM_SAMPLES:
                 lead[start_idx:end_idx] += note
@@ -541,6 +546,7 @@ def build_track():
 # MAIN
 # -------------------------------------------------
 if __name__ == "__main__":
+    np.random.seed(2026)   # drum noise: reproducible output
     print("Generare piesă matematică 'top' (5 minute)...")
     track = build_track()
     print("Scriere fisier audio WAV...")

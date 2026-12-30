@@ -77,73 +77,70 @@ CHORD_SEMITONES = {
     'C':  [0, 4, 7, 12, 16, 19, 24],
     'G':  [-1, 2, 7, 11, 14, 19, 23],
     'Am': [0, 4, 9, 12, 16, 21, 24],
-    'F':  [0, 5, 8, 12, 17, 20, 24],
+    'F':  [0, 5, 9, 12, 17, 21, 24],
     'Bb': [2, 5, 10, 14, 17, 22],
     'D':  [2, 6, 9, 14, 18, 21],
     'Em': [4, 7, 11, 16, 19, 23]
 }
 
 # -------------------------------------------------
-# 1. Exact series-based evaluation of eta_a(t) and derivatives
+# 1. Accelerated evaluation of eta_a(t) and its derivatives
 # -------------------------------------------------
-def eta_a(t, a: float = 1.0, N: int = 100_000) -> np.ndarray:
-    t_arr = np.atleast_1d(t).astype(float)
-    m = np.arange(N)
-    signs = (-1.0) ** m
-    base = a * m + 1.0
-    res = np.empty_like(t_arr)
-    for i, tv in enumerate(t_arr):
-        res[i] = float(np.sum(signs / (base ** tv)))
+def eta_derivative(t, a: float = 1.0, k: int = 0, M: int = 24, N: int = 36):
+    """k-th derivative of eta_a at t > 0, accurate to about 1e-15.
+
+    The first M terms are summed directly; the alternating tail is summed with
+    the geometric-rate (3^-n) algorithm of Section 6. A plain partial sum must
+    NOT be used: its error is about log(aN)^k (aN)^(-t) / 2, which for small t
+    is larger than eta_a'' itself, even with N = 100000 terms.
+    """
+    t_arr = np.atleast_1d(np.asarray(t, dtype=float))
+    m = np.arange(M + N)
+    ln_base = np.log(a * m + 1.0)
+    terms = (-ln_base) ** k * np.exp(-np.outer(t_arr, ln_base))
+    res = terms[:, :M] @ ((-1.0) ** m[:M])
+    v = terms[:, M:]
+    tail = np.zeros_like(t_arr)
+    for n in range(N):
+        tail += v[:, 0] / 3.0 ** n
+        v = v[:, :-1] - 2.0 * v[:, 1:]
+    res = res + (-1.0) ** M * (2.0 / 3.0) * tail
     return res if res.size > 1 else float(res[0])
 
 
-def eta_a_prime(t, a: float = 1.0, N: int = 100_000) -> np.ndarray:
-    t_arr = np.atleast_1d(t).astype(float)
-    m = np.arange(N)
-    signs = (-1.0) ** m
-    base = a * m + 1.0
-    ln_base = np.log(base)
-    res = np.empty_like(t_arr)
-    for i, tv in enumerate(t_arr):
-        res[i] = float(np.sum(-signs * ln_base / (base ** tv)))
-    return res if res.size > 1 else float(res[0])
+def eta_a(t, a: float = 1.0):
+    return eta_derivative(t, a, 0)
 
 
-def eta_a_double_prime(t, a: float = 1.0, N: int = 100_000) -> np.ndarray:
-    t_arr = np.atleast_1d(t).astype(float)
-    m = np.arange(N)
-    signs = (-1.0) ** m
-    base = a * m + 1.0
-    ln_base = np.log(base)
-    res = np.empty_like(t_arr)
-    for i, tv in enumerate(t_arr):
-        res[i] = float(np.sum(signs * ln_base ** 2 / (base ** tv)))
-    return res if res.size > 1 else float(res[0])
+def eta_a_prime(t, a: float = 1.0):
+    return eta_derivative(t, a, 1)
+
+
+def eta_a_double_prime(t, a: float = 1.0):
+    return eta_derivative(t, a, 2)
 
 
 # -------------------------------------------------
 # 2. Riccati objects
 # -------------------------------------------------
-def phi_a(t, a: float = 1.0, N: int = 100_000) -> np.ndarray:
-    return eta_a_prime(t, a, N) / eta_a(t, a, N)
+def phi_a(t, a: float = 1.0):
+    return eta_a_prime(t, a) / eta_a(t, a)
 
 
-def forcing_q_a(t, a: float = 1.0, N: int = 100_000) -> np.ndarray:
-    return eta_a_double_prime(t, a, N) / eta_a(t, a, N)
+def forcing_q_a(t, a: float = 1.0):
+    return eta_a_double_prime(t, a) / eta_a(t, a)
 
 
-def phi_a_prime(t, a: float = 1.0, N: int = 100_000) -> np.ndarray:
-    phi = phi_a(t, a, N)
-    q = forcing_q_a(t, a, N)
-    return q - phi ** 2
+def phi_a_prime(t, a: float = 1.0):
+    return forcing_q_a(t, a) - phi_a(t, a) ** 2
 
 
-def phi_asymptotic(t, a: float = 1.0) -> np.ndarray:
+def phi_asymptotic(t, a: float = 1.0):
     return np.log(a + 1.0) * ((a + 1.0) ** (-t))
 
 
-def phi_a_e(t, a: float = 1.0, N: int = 100_000) -> np.ndarray:
-    return -forcing_q_a(t, a, N) / 2.0
+def phi_a_e(t, a: float = 1.0):
+    return -forcing_q_a(t, a) / 2.0
 
 
 # -------------------------------------------------
@@ -225,25 +222,60 @@ def get_chord_field_gradient(y, chord_name):
 
 
 # -------------------------------------------------
-# MELODIE
+# MELODIE (Riccati-Gamma)
 # -------------------------------------------------
+def _to_unit(x):
+    """Affine map of an array onto [-1, 1]."""
+    return 2.0 * (x - x.min()) / (x.max() - x.min()) - 1.0
+
+
+def riccati_gamma_line(num_notes: int, a: float = 1.0, phrase: int = 32,
+                       t_max: float = 4.0, seed: int = 2026):
+    """Melodic contour and fluctuation, both read off the article.
+
+    Phrases alternate: eta_a(t) (strictly increasing, Thm. 4.2) makes the line
+    rise, phi_a(t) (strictly decreasing, Prop. 5.1) makes it fall, so the line
+    is a continuous sequence of arches with values in [-1, 1].
+    The fluctuation is f_a(X_t) - eta_a(t) with X_t ~ Gamma(t, 1) drawn afresh
+    for each note; it has mean zero by Thm. 3.1 and is divided by the standard
+    deviation of f_a(X_t) (Monte Carlo estimate).
+    """
+    rng = np.random.default_rng(seed)
+    tt = np.linspace(0.05, t_max, phrase)
+    eta = eta_a(tt, a)
+    rise, fall = _to_unit(eta), _to_unit(phi_a(tt, a))
+    f_a = lambda x: 1.0 / (1.0 + np.exp(-a * x))
+    sd = np.std(f_a(rng.gamma(tt, size=(20_000, phrase))), axis=0)
+    contour, fluct = [], []
+    for p in range(-(-num_notes // phrase)):
+        contour.append(rise if p % 2 == 0 else fall)
+        fluct.append((f_a(rng.gamma(tt)) - eta) / sd)
+    return np.concatenate(contour)[:num_notes], np.concatenate(fluct)[:num_notes]
+
+
+def nearest(pitch: float, allowed) -> int:
+    """Element of `allowed` closest to `pitch`."""
+    allowed = np.asarray(allowed)
+    return int(allowed[np.argmin(np.abs(allowed - pitch))])
+
+
 def generate_melody_sequence(chord_sequence):
     num_steps = NUM_BEATS * 2  # 8th notes
     pitches = np.zeros(num_steps)
     y = 12.0
     last_dir = 0.0
+    contour, fluct = riccati_gamma_line(num_steps, a=1.0)
 
     for s in range(num_steps):
         measure = s // 8
         chord_name = chord_sequence[measure]
 
-        drive_base = 1.8 * np.sin(2.0 * np.pi * s / 32.0)
-        noise = np.random.normal(0, 0.7)
-        drive = drive_base + noise + 0.35 * last_dir
+        # Target: eta_a rises, phi_a falls, plus f_a(X_t) - eta_a(t), mean zero (Thm. 3.1)
+        target = 12.0 + 8.0 * contour[s] + 2.5 * fluct[s]
 
         _, grad = get_chord_field_gradient(y, chord_name)
 
-        y_new = y + 0.09 * drive + 0.42 * grad
+        y_new = y + 0.60 * (target - y) + 0.35 * last_dir + 0.42 * grad
         y_new = np.clip(y_new, 0.0, 22.0)
 
         last_dir = np.sign(y_new - y)
@@ -426,8 +458,8 @@ class LeadSynth:
 
         for s in range(len(pitches)):
             measure = s // 8
-            is_solo = (72 <= measure < 88)
-            is_vocal = (24 <= measure < 72) or (88 <= measure < 96)
+            is_solo = (56 <= measure < 72)
+            is_vocal = (24 <= measure < 56) or (72 <= measure < 96)
             if not (is_solo or is_vocal):
                 continue
 
@@ -437,6 +469,9 @@ class LeadSynth:
                     pitch = 0.65 * pitch + 0.35 * pitches[s - 1]
             else:
                 pitch = np.round(pitch)
+
+            # Snap to the nearest tone of the active chord
+            pitch = nearest(pitch, CHORD_SEMITONES[chord_sequence[measure]])
 
             f0 = 261.63 * (2.0 ** (pitch / 12.0))
             note = np.zeros(step_samples)
@@ -462,7 +497,7 @@ class LeadSynth:
                 env = adsr_envelope(t_note, A=0.025, D=0.14, S=0.82, R=0.20, total_dur=step_dur)
                 note *= env
 
-            start_idx = s * step_samples
+            start_idx = int(s * step_dur * self.fs)
             end_idx = start_idx + step_samples
             if end_idx <= NUM_SAMPLES:
                 lead[start_idx:end_idx] += note
@@ -625,17 +660,13 @@ def build_track():
     # -------------------------------------------------
     print("Integrare melodie Riccati în Outro (măsurile 88-96)...")
     # Generăm melodia Riccati-Gamma standard (a=1.0)
-    t_vals = np.linspace(0.5, 6.0, 32)
-    phi_vals = phi_a(t_vals, a=1.0)
-    phi_vals = smooth(phi_vals, w=7)
-    phi_vals -= np.mean(phi_vals)
-    midi_center = 60.0
-    midi_span = 5.0
-    midi_notes = midi_center + midi_span * (phi_vals / (np.max(np.abs(phi_vals)) + 1e-12))
-
-    eta_vals = eta_a(t_vals, a=1.0)
-    durations = 0.35 + 0.25 * (1.0 / (1.0 + np.exp(-8.0 * (eta_vals - 0.75))))
-    durations = np.clip(durations, 0.18, 0.7)
+    midi_notes, durations = riccati_melody(a=1.0)
+    # 4 note pe măsură: acordul și durata urmează exact grila măsurilor
+    midi_notes = np.array([
+        nearest(note, 60 + np.array(CHORD_SEMITONES[chord_sequence[88 + i // 4]]))
+        for i, note in enumerate(midi_notes)])
+    durations = np.concatenate([
+        d * MEASURE_DUR / d.sum() for d in durations.reshape(-1, 4)])
 
     # Sintetizăm melodia
     riccati_outro_parts = []
@@ -657,9 +688,9 @@ def build_track():
     # Adăugăm în Outro la măsura 88
     start_outro_idx = int(88 * MEASURE_DUR * FS)
     end_outro_idx = start_outro_idx + len(riccati_outro)
-    if end_outro_idx <= NUM_SAMPLES:
-        # Îmbinăm melodia Riccati cu o pondere dulce (0.35)
-        mix[start_outro_idx:end_outro_idx] += 0.35 * riccati_outro
+    end_outro_idx = min(end_outro_idx, NUM_SAMPLES)
+    # Îmbinăm melodia Riccati cu o pondere dulce (0.35)
+    mix[start_outro_idx:end_outro_idx] += 0.35 * riccati_outro[:end_outro_idx - start_outro_idx]
 
     mix *= dyn_env
     mix = normalize(mix, 0.95)
@@ -680,7 +711,7 @@ def build_track():
 # 4. Figure 1 small (a = 1, 2)
 # -------------------------------------------------
 def make_figure_1_small(filename: str = "Figure_1.png") -> None:
-    t_vals = np.linspace(0.15, 8.0, 250)
+    t_vals = np.linspace(0.01, 8.0, 400)
 
     eta_1 = eta_a(t_vals, a=1.0)
     eta_2 = eta_a(t_vals, a=2.0)
@@ -696,7 +727,7 @@ def make_figure_1_small(filename: str = "Figure_1.png") -> None:
     plt.style.use("seaborn-v0_8-whitegrid")
     fig, axs = plt.subplots(2, 2, figsize=(14, 11), dpi=150)
     fig.suptitle(
-        r"Numerical Validation of the Riccati-Stochastic Triality "
+        r"Numerical Validation of the Riccati-Gamma Framework "
         r"for Dirichlet $\eta_a(t)$ Functions",
         fontsize=18, fontweight="bold", color="#1e293b", y=0.96,
     )
@@ -710,7 +741,7 @@ def make_figure_1_small(filename: str = "Figure_1.png") -> None:
     axs[0, 0].axhline(1.0, color="#334155", linestyle=":", linewidth=1.2,
                       label=r"Limit $t \to \infty$: $1$")
     axs[0, 0].set_title(
-        r"1. Behaviour of $\eta_a(t)$ (Thm. 4.4)",
+        r"1. Behaviour of $\eta_a(t)$ (Thm. 4.2)",
         fontsize=13, fontweight="bold", color="#334155",
     )
     axs[0, 0].set_xlabel(r"$t$ (stochastic time)", fontsize=11)
@@ -728,7 +759,7 @@ def make_figure_1_small(filename: str = "Figure_1.png") -> None:
     axs[0, 1].plot(t_vals, phi_as_2, color="#10b981", linestyle="--",
                    linewidth=2, label=r"$\varphi_{\mathrm{as},2}(t)$ asymptotic")
     axs[0, 1].set_title(
-        r"2. Riccati field $\varphi_a(t)$ vs asymptotic manifold (Thm. 5.4)",
+        r"2. Riccati field $\varphi_a(t)$ vs asymptotic manifold (Thm. 5.3)",
         fontsize=13, fontweight="bold", color="#334155",
     )
     axs[0, 1].set_xlabel(r"$t$", fontsize=11)
@@ -742,7 +773,7 @@ def make_figure_1_small(filename: str = "Figure_1.png") -> None:
                    label=r"$q_2(t) < 0$ ($a=2$)")
     axs[1, 0].axhline(0, color="#94a3b8", linestyle="-", linewidth=1)
     axs[1, 0].set_title(
-        r"3. Riccati forcing $q_a(t) < 0 \Rightarrow$ concavity (Thm. 4.4)",
+        r"3. Riccati forcing $q_a(t) < 0 \Rightarrow$ concavity (Thm. 4.2)",
         fontsize=13, fontweight="bold", color="#334155",
     )
     axs[1, 0].set_xlabel(r"$t$", fontsize=11)
@@ -755,7 +786,7 @@ def make_figure_1_small(filename: str = "Figure_1.png") -> None:
     axs[1, 1].plot(t_vals, neg_phi_sq_1, color="#ea580c", linestyle=":",
                    linewidth=2.5, label=r"$-\varphi_1^2(t)$")
     axs[1, 1].set_title(
-        r"4. Log-concavity: $\varphi_a'(t) < -\varphi_a^2(t) \leq 0$ (Thm. 4.4)",
+        r"4. Log-concavity: $\varphi_a'(t) < -\varphi_a^2(t) \leq 0$ (Thm. 4.2)",
         fontsize=13, fontweight="bold", color="#334155",
     )
     axs[1, 1].set_xlabel(r"$t$", fontsize=11)
@@ -773,7 +804,7 @@ def make_figure_1_small(filename: str = "Figure_1.png") -> None:
 # 5. Figure 1 large (a = 10, 11)
 # -------------------------------------------------
 def make_figure_1_large(filename: str = "Figure_1_large.png") -> None:
-    t_vals = np.linspace(0.15, 8.0, 250)
+    t_vals = np.linspace(0.01, 8.0, 400)
 
     eta_10 = eta_a(t_vals, a=10.0)
     eta_11 = eta_a(t_vals, a=11.0)
@@ -789,7 +820,7 @@ def make_figure_1_large(filename: str = "Figure_1_large.png") -> None:
     plt.style.use("seaborn-v0_8-whitegrid")
     fig, axs = plt.subplots(2, 2, figsize=(14, 11), dpi=150)
     fig.suptitle(
-        r"Numerical Validation of the Riccati-Stochastic Triality "
+        r"Numerical Validation of the Riccati-Gamma Framework "
         r"for Dirichlet $\eta_a(t)$ Functions (large $a$)",
         fontsize=18, fontweight="bold", color="#1e293b", y=0.96,
     )
@@ -803,7 +834,7 @@ def make_figure_1_large(filename: str = "Figure_1_large.png") -> None:
     axs[0, 0].axhline(1.0, color="#334155", linestyle=":", linewidth=1.2,
                       label=r"Limit $t \to \infty$: $1$")
     axs[0, 0].set_title(
-        r"1. Behaviour of $\eta_a(t)$ (Thm. 4.4)",
+        r"1. Behaviour of $\eta_a(t)$ (Thm. 4.2)",
         fontsize=13, fontweight="bold", color="#334155",
     )
     axs[0, 0].set_xlabel(r"$t$ (stochastic time)", fontsize=11)
@@ -821,7 +852,7 @@ def make_figure_1_large(filename: str = "Figure_1_large.png") -> None:
     axs[0, 1].plot(t_vals, phi_as_11, color="#2dd4bf", linestyle="--",
                    linewidth=2, label=r"$\varphi_{\mathrm{as},11}(t)$ asymptotic")
     axs[0, 1].set_title(
-        r"2. Riccati field $\varphi_a(t)$ vs asymptotic manifold (Thm. 5.4)",
+        r"2. Riccati field $\varphi_a(t)$ vs asymptotic manifold (Thm. 5.3)",
         fontsize=13, fontweight="bold", color="#334155",
     )
     axs[0, 1].set_xlabel(r"$t$", fontsize=11)
@@ -835,7 +866,7 @@ def make_figure_1_large(filename: str = "Figure_1_large.png") -> None:
                    label=r"$q_{11}(t) < 0$ ($a=11$)")
     axs[1, 0].axhline(0, color="#94a3b8", linestyle="-", linewidth=1)
     axs[1, 0].set_title(
-        r"3. Riccati forcing $q_a(t) < 0 \Rightarrow$ concavity (Thm. 4.4)",
+        r"3. Riccati forcing $q_a(t) < 0 \Rightarrow$ concavity (Thm. 4.2)",
         fontsize=13, fontweight="bold", color="#334155",
     )
     axs[1, 0].set_xlabel(r"$t$", fontsize=11)
@@ -848,7 +879,7 @@ def make_figure_1_large(filename: str = "Figure_1_large.png") -> None:
     axs[1, 1].plot(t_vals, neg_phi_sq_10, color="#ea580c", linestyle=":",
                    linewidth=2.5, label=r"$-\varphi_{10}^2(t)$")
     axs[1, 1].set_title(
-        r"4. Log-concavity: $\varphi_a'(t) < -\varphi_a^2(t) \leq 0$ (Thm. 4.4)",
+        r"4. Log-concavity: $\varphi_a'(t) < -\varphi_a^2(t) \leq 0$ (Thm. 4.2)",
         fontsize=13, fontweight="bold", color="#334155",
     )
     axs[1, 1].set_xlabel(r"$t$", fontsize=11)
@@ -866,7 +897,7 @@ def make_figure_1_large(filename: str = "Figure_1_large.png") -> None:
 # 6. Figure 2 small (a = 1, 2) – trapping inequality
 # -------------------------------------------------
 def make_figure_2_small(filename: str = "Figure_2.png") -> None:
-    t_vals = np.linspace(0.15, 8.0, 250)
+    t_vals = np.linspace(0.01, 8.0, 400)
     phi_1 = phi_a(t_vals, a=1.0)
     phi_2 = phi_a(t_vals, a=2.0)
     phi_e_1 = phi_a_e(t_vals, a=1.0)
@@ -875,7 +906,7 @@ def make_figure_2_small(filename: str = "Figure_2.png") -> None:
     plt.style.use("seaborn-v0_8-whitegrid")
     fig, axs = plt.subplots(1, 2, figsize=(14, 6), dpi=150)
     fig.suptitle(
-        r"Comparison of Riccati field $\varphi_a(t)$ and dynamical equilibrium "
+        r"Comparison of Riccati field $\varphi_a(t)$ and reference curve "
         r"$\varphi_{a,e}(t) = -\eta_a''(t)/(2\eta_a(t))$",
         fontsize=16, fontweight="bold", color="#1e293b", y=0.96,
     )
@@ -883,22 +914,22 @@ def make_figure_2_small(filename: str = "Figure_2.png") -> None:
     axs[0].plot(t_vals, phi_1, color="#2563eb", linewidth=2.5,
                 label=r"$\varphi_1(t)$ (Riccati field)")
     axs[0].plot(t_vals, phi_e_1, color="#ea580c", linestyle="--",
-                linewidth=2.5, label=r"$\varphi_{1,e}(t)$ (dynamical eq.)")
+                linewidth=2.5, label=r"$\varphi_{1,e}(t)$ (reference curve)")
     axs[0].set_title(r"$a = 1$ (Dirichlet eta function)",
                      fontsize=13, fontweight="bold", color="#334155")
     axs[0].set_xlabel(r"$t$", fontsize=11)
-    axs[0].set_ylabel(r"dynamics value", fontsize=11)
+    axs[0].set_ylabel(r"value", fontsize=11)
     axs[0].legend(loc="upper right", frameon=True, facecolor="white",
                   edgecolor="#e2e8f0")
 
     axs[1].plot(t_vals, phi_2, color="#db2777", linewidth=2.5,
                 label=r"$\varphi_2(t)$ (Riccati field)")
     axs[1].plot(t_vals, phi_e_2, color="#10b981", linestyle="--",
-                linewidth=2.5, label=r"$\varphi_{2,e}(t)$ (dynamical eq.)")
+                linewidth=2.5, label=r"$\varphi_{2,e}(t)$ (reference curve)")
     axs[1].set_title(r"$a = 2$ (Dirichlet beta function)",
                      fontsize=13, fontweight="bold", color="#334155")
     axs[1].set_xlabel(r"$t$", fontsize=11)
-    axs[1].set_ylabel(r"dynamics value", fontsize=11)
+    axs[1].set_ylabel(r"value", fontsize=11)
     axs[1].legend(loc="upper right", frameon=True, facecolor="white",
                   edgecolor="#e2e8f0")
 
@@ -912,7 +943,7 @@ def make_figure_2_small(filename: str = "Figure_2.png") -> None:
 # 7. Figure 2 large (a = 10, 11) – trapping inequality
 # -------------------------------------------------
 def make_figure_2_large(filename: str = "Figure_2_large.png") -> None:
-    t_vals = np.linspace(0.15, 8.0, 250)
+    t_vals = np.linspace(0.01, 8.0, 400)
     phi_10 = phi_a(t_vals, a=10.0)
     phi_11 = phi_a(t_vals, a=11.0)
     phi_e_10 = phi_a_e(t_vals, a=10.0)
@@ -921,7 +952,7 @@ def make_figure_2_large(filename: str = "Figure_2_large.png") -> None:
     plt.style.use("seaborn-v0_8-whitegrid")
     fig, axs = plt.subplots(1, 2, figsize=(14, 6), dpi=150)
     fig.suptitle(
-        r"Comparison of Riccati field $\varphi_a(t)$ and dynamical equilibrium "
+        r"Comparison of Riccati field $\varphi_a(t)$ and reference curve "
         r"$\varphi_{a,e}(t) = -\eta_a''(t)/(2\eta_a(t))$ (large $a$)",
         fontsize=16, fontweight="bold", color="#1e293b", y=0.96,
     )
@@ -929,22 +960,30 @@ def make_figure_2_large(filename: str = "Figure_2_large.png") -> None:
     axs[0].plot(t_vals, phi_10, color="#22c55e", linewidth=2.5,
                 label=r"$\varphi_{10}(t)$ (Riccati field)")
     axs[0].plot(t_vals, phi_e_10, color="#f97316", linestyle="--",
-                linewidth=2.5, label=r"$\varphi_{10,e}(t)$ (dynamical eq.)")
+                linewidth=2.5, label=r"$\varphi_{10,e}(t)$ (reference curve)")
     axs[0].set_title(r"$a = 10$",
                      fontsize=13, fontweight="bold", color="#334155")
     axs[0].set_xlabel(r"$t$", fontsize=11)
-    axs[0].set_ylabel(r"dynamics value", fontsize=11)
+    axs[0].set_ylabel(r"value", fontsize=11)
     axs[0].legend(loc="upper right", frameon=True, facecolor="white",
                   edgecolor="#e2e8f0")
 
     axs[1].plot(t_vals, phi_11, color="#a855f7", linewidth=2.5,
                 label=r"$\varphi_{11}(t)$ (Riccati field)")
     axs[1].plot(t_vals, phi_e_11, color="#14b8a6", linestyle="--",
-                linewidth=2.5, label=r"$\varphi_{11,e}(t)$ (dynamical eq.)")
+                linewidth=2.5, label=r"$\varphi_{11,e}(t)$ (reference curve)")
+    # Inset: the ratio makes the change of ordering at T_*(a) visible
+    for ax, a, ratio in ((axs[0], 10.0, phi_10 / phi_e_10), (axs[1], 11.0, phi_11 / phi_e_11)):
+        ins = ax.inset_axes([0.40, 0.24, 0.56, 0.46])
+        ins.plot(t_vals, ratio, color="#1e293b", linewidth=2)
+        ins.axhline(1.0, color="#64748b", linewidth=1)
+        ins.axhline(2.0 / log(a + 1.0), color="#64748b", linestyle=":", linewidth=1.5)
+        ins.plot([find_trapping_threshold(a)], [1.0], "o", color="#b91c1c", markersize=6)
+        ins.set_title(rf"$\varphi_{{{a:.0f}}}(t)/\varphi_{{{a:.0f},e}}(t)$", fontsize=11)
     axs[1].set_title(r"$a = 11$",
                      fontsize=13, fontweight="bold", color="#334155")
     axs[1].set_xlabel(r"$t$", fontsize=11)
-    axs[1].set_ylabel(r"dynamics value", fontsize=11)
+    axs[1].set_ylabel(r"value", fontsize=11)
     axs[1].legend(loc="upper right", frameon=True, facecolor="white",
                   edgecolor="#e2e8f0")
 
@@ -958,7 +997,7 @@ def make_figure_2_large(filename: str = "Figure_2_large.png") -> None:
 # 8. Tables
 # -------------------------------------------------
 def print_table_1() -> None:
-    print("\nTable 1: Trapping inequality 0 < phi_{a,e}(t) < phi_a(t)")
+    print("\nTable 1: phi_a(t) versus the reference curve phi_{a,e}(t)")
     print("and the asymptotic manifold; last column ratio -> 2/ln(a+1).")
     print("-" * 78)
     header = "{:>4} {:>6} {:>12} {:>14} {:>12} {:>12}".format(
@@ -974,7 +1013,7 @@ def print_table_1() -> None:
             pe = float(phi_a_e(t, a))
             pas = L * (a + 1.0) ** (-t)
             ratio = ph / pe if pe != 0 else float("inf")
-            print(f"{a:>4.1f} {t:>6.1f} {ph:>12.4f} {pe:>14.4f} {pas:>12.4f} {ratio:>12.4f}")
+            print(f"{a:>4.1f} {t:>6.1f} {ph:>12.4e} {pe:>14.4e} {pas:>12.4e} {ratio:>12.4f}")
 
     print("-" * 78)
 
@@ -1004,15 +1043,27 @@ def print_table_2() -> None:
     print(f"reference: eta'(1) = gamma*ln(2) - (ln 2)^2/2 = {ref_k1:.12f}")
 
 
-def find_trapping_threshold(a: float, lo: float = 0.1, hi: float = 1.0,
-                             tol: float = 1e-7) -> float:
-    fa = lambda t: float(phi_a(t, a)) - float(phi_a_e(t, a))
+def find_trapping_threshold(a: float, t_max: float = 30.0,
+                            tol: float = 1e-10) -> float:
+    """Smallest T >= 0 such that phi_a - phi_{a,e} keeps a constant sign on
+    (T, t_max]; 0.0 means that the sign never changes.
+
+    The sign is that of 2 eta_a' + eta_a'', rescaled by (a+1)^t.
+    """
+    g = lambda t: (2.0 * eta_a_prime(t, a) + eta_a_double_prime(t, a)) * (a + 1.0) ** t
+    grid = np.concatenate([np.geomspace(1e-6, 0.1, 60), np.linspace(0.1, t_max, 3000)[1:]])
+    sign = np.sign(g(grid))
+    changes = np.nonzero(sign[1:] != sign[:-1])[0]
+    if changes.size == 0:
+        return 0.0
+    lo, hi = grid[changes[-1]], grid[changes[-1] + 1]
+    s_hi = np.sign(g(hi))
     while hi - lo > tol:
         mid = 0.5 * (lo + hi)
-        if fa(mid) < 0:
-            lo = mid
-        else:
+        if np.sign(g(mid)) == s_hi:
             hi = mid
+        else:
+            lo = mid
     return 0.5 * (lo + hi)
 
 
@@ -1023,8 +1074,18 @@ def _midi_to_freq(midi_note: float) -> float:
     return 440.0 * (2.0 ** ((midi_note - 69.0) / 12.0))
 
 
-def smooth(x: np.ndarray, w: int = 5) -> np.ndarray:
-    return np.convolve(x, np.ones(w) / w, mode="same")
+def riccati_melody(a: float = 1.0, num_notes: int = 32):
+    """Pitches (MIDI, unquantised) and durations (s) of the Riccati melody.
+
+    Pitch: contour eta_a (rising) / phi_a (falling) plus the Gamma-process
+    fluctuation. Duration: increasing function of eta_a(t).
+    """
+    phrase = num_notes // 2
+    contour, fluct = riccati_gamma_line(num_notes, a, phrase=phrase)
+    midi_notes = 67.0 + 8.0 * contour + 1.5 * np.clip(fluct, -2.0, 2.0)
+    eta_vals = np.tile(eta_a(np.linspace(0.05, 4.0, phrase), a), 2)
+    durations = 0.35 + 0.25 / (1.0 + np.exp(-8.0 * (eta_vals - 0.75)))
+    return midi_notes, durations
 
 
 def synth_note(freq: float, dur: float, sr: int = 44100) -> np.ndarray:
@@ -1044,6 +1105,8 @@ def synth_note(freq: float, dur: float, sr: int = 44100) -> np.ndarray:
     ])
 
     env = env[:len(t)]
+    release = max(int(0.10 * len(t)), 1)
+    env[-release:] *= np.linspace(1.0, 0.0, release)   # avoid clicks between notes
     signal_wave *= env
     signal_wave /= np.max(np.abs(signal_wave) + 1e-12)
     return signal_wave
@@ -1063,17 +1126,10 @@ def synthesize_beatles_melody(midi_notes: np.ndarray,
 
 def save_beatles_melody(filename: str = "riccati_beatles.wav",
                         a: float = 1.0) -> None:
-    t_vals = np.linspace(0.5, 6.0, 32)
-    phi_vals = phi_a(t_vals, a=a)
-    phi_vals = smooth(phi_vals, w=7)
-    phi_vals -= np.mean(phi_vals)
-    midi_center = 60.0
-    midi_span = 5.0
-    midi_notes = midi_center + midi_span * (phi_vals / (np.max(np.abs(phi_vals)) + 1e-12))
-
-    eta_vals = eta_a(t_vals, a=a)
-    durations = 0.35 + 0.25 * (1.0 / (1.0 + np.exp(-8.0 * (eta_vals - 0.75))))
-    durations = np.clip(durations, 0.18, 0.7)
+    midi_notes, durations = riccati_melody(a)
+    # C major pentatonic scale
+    pentatonic_scale = [48, 50, 52, 55, 57, 60, 62, 64, 67, 69, 72, 74, 76, 79, 81, 84]
+    midi_notes = np.array([nearest(note, pentatonic_scale) for note in midi_notes])
 
     audio = synthesize_beatles_melody(midi_notes, durations)
     sr = 44100
@@ -1085,6 +1141,7 @@ def save_beatles_melody(filename: str = "riccati_beatles.wav",
 # MAIN
 # -------------------------------------------------
 if __name__ == "__main__":
+    np.random.seed(2026)   # drum noise: reproducible output
     print("=========================================================")
     print("Generare piesă muzicală matematică (5 minute)...")
     track = build_track()
@@ -1103,7 +1160,7 @@ if __name__ == "__main__":
     print_table_1()
     print_table_2()
 
-    print("\nTrapping thresholds T_*(a) from Proposition 5.6 (bisection):")
+    print("\nTrapping thresholds T_*(a) from Proposition 5.4 (0 = holds for all t > 0):")
     for a in (1.0, 2.0, 10.0, 11.0):
         T_star = find_trapping_threshold(a)
         ratio_inf = 2.0 / log(a + 1.0)

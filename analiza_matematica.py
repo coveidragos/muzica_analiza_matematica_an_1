@@ -24,6 +24,8 @@ import scipy.signal as signal
 from scipy.io.wavfile import write
 import sys
 
+from eta_riccati import nearest, riccati_gamma_line
+
 # Reconfigure stdout to handle Unicode characters on Windows console
 if hasattr(sys.stdout, 'reconfigure'):
     try:
@@ -72,7 +74,7 @@ CHORD_SEMITONES = {
     'C':  [0, 4, 7, 12, 16, 19, 24],       # C, E, G chord tones
     'G':  [-1, 2, 7, 11, 14, 19, 23],      # B, D, G chord tones
     'Am': [0, 4, 9, 12, 16, 21, 24],       # A, C, E chord tones
-    'F':  [0, 5, 8, 12, 17, 20, 24],       # F, A, C chord tones
+    'F':  [0, 5, 9, 12, 17, 21, 24],       # F, A, C chord tones
     'Bb': [2, 5, 10, 14, 17, 22]           # Bb, D, F chord tones
 }
 
@@ -284,7 +286,8 @@ def get_chord_field_gradient(y, chord_name):
 def generate_melody_sequence(chord_sequence):
     """
     Melody pitch walk generator.
-    The pitch walks in time driven by a melodic wave (sine) + Brownian motion,
+    The pitch is driven by the Riccati-Gamma line of the article
+    (eta_a rising, phi_a falling, plus Gamma-process fluctuations),
     but is pulled towards the nearest chord tone via a gradient ascent step.
     """
     num_steps = NUM_BEATS * 2 # 8th notes (768 steps)
@@ -292,19 +295,21 @@ def generate_melody_sequence(chord_sequence):
     
     # Start at octave C5 (12 semitones above reference)
     y = 12.0
+    contour, fluct = riccati_gamma_line(num_steps, a=1.0)
     
     for s in range(num_steps):
         measure = s // 8
         chord_name = chord_sequence[measure]
         
         # Dynamic drive representing melodic tension
-        drive = 2.2 * np.sin(2.0 * np.pi * s / 32.0) + np.random.normal(0, 1.1)
+        # Target: eta_a rises, phi_a falls, plus f_a(X_t) - eta_a(t), mean zero (Thm. 3.1)
+        target = 12.0 + 8.0 * contour[s] + 2.5 * fluct[s]
         
         # Compute gradient attraction to current chord tones
         _, grad = get_chord_field_gradient(y, chord_name)
         
-        # Gradient ascent step: y = y + step_drive + step_gradient
-        y = y + 0.12 * drive + 0.48 * grad
+        # Gradient ascent step: y = y + step_target + step_gradient
+        y = y + 0.60 * (target - y) + 0.48 * grad
         y = np.clip(y, 0.0, 22.0) # Restrict pitch to singing range
         
         pitches[s] = y
@@ -341,6 +346,9 @@ def synthesize_lead_track(chord_sequence, pitches):
             # Vocal is discrete: round to nearest semitone
             pitch = np.round(pitch)
             
+        # Snap to the nearest tone of the active chord
+        pitch = nearest(pitch, CHORD_SEMITONES[chord_sequence[measure]])
+
         f0 = 261.63 * (2.0 ** (pitch / 12.0))
         
         note_sig = np.zeros(step_samples)
@@ -372,7 +380,7 @@ def synthesize_lead_track(chord_sequence, pitches):
             
         note_sig *= env
         
-        start_idx = s * step_samples
+        start_idx = int(s * step_dur * FS)
         end_idx = start_idx + step_samples
         if end_idx <= NUM_SAMPLES:
             lead[start_idx:end_idx] = note_sig
@@ -515,6 +523,7 @@ def build_track():
     return compressed
 
 if __name__ == "__main__":
+    np.random.seed(2026)   # drum noise: reproducible output
     print("Incepere generare melodie matematica (5 minute)...")
     track = build_track()
     
